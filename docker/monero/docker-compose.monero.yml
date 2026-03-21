@@ -1,0 +1,106 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MoneroSats — Monero Node Stack
+# ─────────────────────────────────────────────────────────────────────────────
+# Usage:
+#   docker compose -f docker-compose.monero.yml up -d
+#
+# This stack is deployed ALONGSIDE the existing RoboSats fork stack.
+# The robosats-app service needs XMR_WALLET_RPC_URL set to point here.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── Monero daemon (full node) ─────────────────────────────────────────────
+  monerod:
+    image: sethsimmons/simple-monerod:latest
+    container_name: monerod
+    restart: unless-stopped
+    volumes:
+      - monerod_data:/home/monero/.bitmonero
+      - ./monerod.conf:/home/monero/.bitmonero/bitmonero.conf:ro
+    ports:
+      # P2P port (keep open for network participation)
+      - "18080:18080"
+      # RPC port — bind to localhost only (not public)
+      - "127.0.0.1:18081:18081"
+    command: >
+      --config-file=/home/monero/.bitmonero/bitmonero.conf
+    networks:
+      - monero_net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:18081/get_info"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+
+  # ── monero-wallet-rpc ─────────────────────────────────────────────────────
+  # The coordinator's wallet process. Django talks exclusively to this.
+  wallet_rpc:
+    image: sethsimmons/simple-monero-wallet-rpc:latest
+    container_name: wallet_rpc
+    restart: unless-stopped
+    depends_on:
+      monerod:
+        condition: service_healthy
+    volumes:
+      - wallet_data:/home/monero/wallet
+    environment:
+      # Wallet RPC auth — match XMR_WALLET_RPC_USER / XMR_WALLET_RPC_PASS in .env
+      MONERO_WALLET_RPC_USER: ${XMR_WALLET_RPC_USER:-coordinator}
+      MONERO_WALLET_RPC_PASSWORD: ${XMR_WALLET_RPC_PASS:-change_me_in_production}
+    ports:
+      # Expose only to localhost — Django container reaches via internal network
+      - "127.0.0.1:18083:18083"
+    command: >
+      --rpc-bind-port=18083
+      --daemon-address=monerod:18081
+      --wallet-file=/home/monero/wallet/coordinator
+      --password=${XMR_WALLET_PASSWORD:-wallet_password_change_me}
+      --rpc-login=${XMR_WALLET_RPC_USER:-coordinator}:${XMR_WALLET_RPC_PASS:-change_me_in_production}
+      --log-level=1
+      --non-interactive
+    networks:
+      - monero_net
+    healthcheck:
+      test:
+        - "CMD"
+        - "curl"
+        - "-sf"
+        - "--digest"
+        - "-u"
+        - "${XMR_WALLET_RPC_USER:-coordinator}:${XMR_WALLET_RPC_PASS:-change_me_in_production}"
+        - "http://127.0.0.1:18083/json_rpc"
+        - "-d"
+        - '{"jsonrpc":"2.0","id":"0","method":"get_version"}'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ── Tor hidden service for wallet-rpc (optional, high-security deployments) ─
+  # Uncomment if you want the coordinator wallet accessible via Tor only.
+  # tor_wallet:
+  #   image: goldy/tor-hidden-service:latest
+  #   container_name: tor_wallet
+  #   restart: unless-stopped
+  #   links:
+  #     - wallet_rpc
+  #   environment:
+  #     WALLET_RPC_TOR_SERVICE_HOSTS: "18083:wallet_rpc:18083"
+  #     WALLET_RPC_TOR_SERVICE_VERSION: "3"
+  #   volumes:
+  #     - tor_wallet_keys:/var/lib/tor/hidden_service/
+  #   networks:
+  #     - monero_net
+
+networks:
+  monero_net:
+    driver: bridge
+
+volumes:
+  monerod_data:
+    driver: local
+  wallet_data:
+    driver: local
+  # tor_wallet_keys:
